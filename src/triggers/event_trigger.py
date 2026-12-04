@@ -326,17 +326,24 @@ class SyslogUDPServer:
                 if servidor_ref.callback_evento:
                     servidor_ref.callback_evento(evento)
 
-        self._server = _ReusableUDPServer((self.host, self.port), SyslogHandler)
-        logger.info(
-            f"Listener Syslog UDP escutando em {self.host}:{self.port} "
-            f"(filtro_ip={'ativo' if self.ips_permitidos else 'desativado'})"
-        )
+        try:
+            self._server = _ReusableUDPServer((self.host, self.port), SyslogHandler)
+            logger.info(
+                f"Listener Syslog UDP escutando em {self.host}:{self.port} "
+                f"(filtro_ip={'ativo' if self.ips_permitidos else 'desativado'})"
+            )
+        except Exception:
+            logger.exception(f"Falha ao inicializar o Listener Syslog UDP em {self.host}:{self.port}")
+            self._server = None
+            raise
 
         if bloqueante:
             try:
                 self._server.serve_forever()
             except KeyboardInterrupt:
                 logger.info("Listener Syslog UDP interrompido pelo usuário.")
+            except Exception:
+                logger.exception("Erro inesperado durante a execução do loop do Listener Syslog UDP.")
             finally:
                 self.parar()
         else:
@@ -344,8 +351,19 @@ class SyslogUDPServer:
             self._thread.start()
 
     def parar(self) -> None:
-        if self._server:
-            self._server.shutdown()
-            self._server.server_close()
-            self._server = None
-            logger.info("Listener Syslog UDP encerrado.")
+        servidor = self._server
+        if not servidor:
+            return
+
+        self._server = None
+        try:
+            servidor.shutdown()
+        except Exception:
+            logger.exception("Erro ao interromper o loop do Listener Syslog UDP durante o shutdown.")
+
+        try:
+            servidor.server_close()
+        except Exception:
+            logger.exception("Erro ao fechar o socket do Listener Syslog UDP durante o server_close.")
+
+        logger.info("Listener Syslog UDP encerrado.")
