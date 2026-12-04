@@ -12,6 +12,8 @@ from typing import Any, Callable, Dict, Iterable, Optional, Set
 logger = logging.getLogger("EventTrigger")
 # Limite máximo de tamanho do corpo da requisição HTTP (1 MB) para evitar payloads exagerados.
 MAX_PAYLOAD_BYTES = 1024 * 1024
+# Limite máximo de tamanho de um datagrama UDP Syslog (64 KB).
+MAX_SYSLOG_BYTES = 64 * 1024
 
 
 def _normalizar_ips_permitidos(ips_permitidos: Optional[Iterable[str]]) -> Optional[Set[str]]:
@@ -297,6 +299,8 @@ class SyslogUDPServer:
         port: int = 1514,
         callback_evento: Optional[Callable[[Dict[str, Any]], Any]] = None,
         ips_permitidos: Optional[Iterable[str]] = None,
+        token_autenticacao: Optional[str] = None,
+        validacao_estrita: bool = False,
     ):
         # Prioridade do host: argumento `host` -> env `SYSLOG_HOST` -> `"0.0.0.0"`.
         host_resolvido = (host or os.getenv("SYSLOG_HOST") or "0.0.0.0").strip() or "0.0.0.0"
@@ -304,20 +308,86 @@ class SyslogUDPServer:
         self.port = port
         self.callback_evento = callback_evento
 
-        # UDP não possui cabeçalhos HTTP como X-Webhook-Token, então o controle de origem aqui é por IP.
+        # Token opcional para autenticar datagramas (ex.: prefixo `token=<valor> ` na mensagem).
+        token_limpo = (
+            token_autenticacao if token_autenticacao is not None else os.getenv("SYSLOG_TOKEN", "")
+        ).strip()
+        self.token_autenticacao: Optional[str] = token_limpo or None
+
+        # Controle de origem por IP e validação estrutural opcional do datagrama.
         self.ips_permitidos: Optional[Set[str]] = _normalizar_ips_permitidos(ips_permitidos)
+        self.validacao_estrita = validacao_estrita
 
         self._server: Optional[socketserver.UDPServer] = None
         self._thread: Optional[threading.Thread] = None
 
+    @staticmethod
+    def _extrair_e_validar_token(mensagem: str, token_esperado: str) -> tuple[bool, str]:
+        """Valida prefixo `token=<valor>` (com ou sem `|`) e retorna (autorizado, mensagem_limpa)."""
+        texto = mensagem.strip()
+        if not texto.startswith("token="):
+            return False, mensagem
+
+        sem_prefixo = texto[len("token=") :]
+        separadores = [idx for idx, ch in enumerate(sem_prefixo) if ch.isspace() or ch == "|"]
+        if not separadores:
+            token_recebido = sem_prefixo.strip()
+            resto = ""
+        else:
+            corte = separadores[0]
+            token_recebido = sem_prefixo[:corte].strip()
+            resto = sem_prefixo[corte:].lstrip(" |\t\r\n")
+
+        if not token_recebido or not hmac.compare_digest(token_recebido, token_esperado):
+            return False, mensagem
+
+        return True, resto
+
+    @classmethod
+    def _validar_estrutura_pacote(cls, dados_bytes: bytes, estrito: bool = False) -> tuple[bool, str, str]:
+        """Valida tamanho, decodificação e estrutura mínima de um datagrama UDP."""
+        if not dados_bytes:
+            return False, "datagrama vazio", ""
+
+        if len(dados_bytes) > MAX_SYSLOG_BYTES:
+            return False, f"datagrama excede {MAX_SYSLOG_BYTES} bytes ({len(dados_bytes)})", ""
+
+        if b"\x00" in dados_bytes:
+            return False, "datagrama contém byte nulo", ""
+
+        try:
+            mensagem = dados_bytes.decode("utf-8").strip()
+        except UnicodeDecodeError:
+            return False, "falha de decodificação UTF-8", ""
+
+        if not mensagem:
+            return False, "mensagem vazia após strip", ""
+
+        # Bloqueia caracteres de controle não imprimíveis (exceto \t, \n, \r).
+        if any(ord(ch) < 32 and ch not in ("\t", "\n", "\r") for ch in mensagem):
+            return False, "mensagem contém caracteres de controle inválidos", ""
+
+        if estrito:
+            # Em modo estrito, exige tag de prioridade Syslog `<0..191>` no início ou formato `host: msg`.
+            tem_pri = mensagem.startswith("<") and ">" in mensagem[1:6]
+            tem_prefixo_host = ":" in mensagem and len(mensagem.split(":", 1)[0].strip()) >= 2
+            if not (tem_pri or tem_prefixo_host):
+                return False, "formato Syslog fora do padrão estrito", ""
+
+        return True, "", mensagem
+
     def iniciar(self, bloqueante: bool = True) -> None:
-        # Mesma ideia do Webhook: ler `servidor_ref.ips_permitidos` e `servidor_ref.callback_evento`
-        # em tempo real dentro do handler para refletir mudanças feitas após `iniciar()`.
+        # Mesma ideia do Webhook: ler `servidor_ref.ips_permitidos`, `servidor_ref.token_autenticacao`,
+        # `servidor_ref.validacao_estrita` e `servidor_ref.callback_evento` em tempo real no handler.
         servidor_ref = self
 
         class SyslogHandler(socketserver.BaseRequestHandler):
             def handle(self):
                 ips_autorizados = _normalizar_ips_permitidos(servidor_ref.ips_permitidos)
+                token_bruto = servidor_ref.token_autenticacao
+                token_esperado = (
+                    token_bruto.strip() if isinstance(token_bruto, str) and token_bruto.strip() else None
+                )
 
                 # Em UDP, self.client_address traz (ip_remetente, porta_remetente).
                 # Se houver filtro de IP ativo e o remetente não estiver autorizado, descarta o pacote.
@@ -328,9 +398,23 @@ class SyslogUDPServer:
 
                 # self.request em UDPServer é uma tupla (bytes_do_datagrama, socket_do_servidor).
                 dados_bytes = self.request[0]
-                mensagem = dados_bytes.decode("utf-8", errors="replace").strip()
-                if not mensagem:
+                valido, motivo, mensagem = servidor_ref._validar_estrutura_pacote(
+                    dados_bytes,
+                    estrito=servidor_ref.validacao_estrita,
+                )
+                if not valido:
+                    logger.warning(f"Syslog UDP rejeitado ({motivo}) | origem_ip={ip_remetente}")
                     return
+
+                if token_esperado:
+                    autorizado, mensagem = servidor_ref._extrair_e_validar_token(mensagem, token_esperado)
+                    if not autorizado:
+                        logger.warning(
+                            f"Syslog UDP bloqueado: token inválido ou ausente (IP={ip_remetente})."
+                        )
+                        return
+                    if not mensagem:
+                        return
 
                 equipamento = extrair_equipamento_syslog(mensagem)
                 evento = normalizar_evento(
@@ -348,7 +432,9 @@ class SyslogUDPServer:
             self._server = _ReusableUDPServer((self.host, self.port), SyslogHandler)
             logger.info(
                 f"Listener Syslog UDP escutando em {self.host}:{self.port} "
-                f"(filtro_ip={'ativo' if self.ips_permitidos else 'desativado'})"
+                f"(auth_token={'ativo' if self.token_autenticacao else 'desativado'}, "
+                f"filtro_ip={'ativo' if self.ips_permitidos else 'desativado'}, "
+                f"validacao_estrita={'ativa' if self.validacao_estrita else 'desativada'})"
             )
         except Exception:
             logger.exception(f"Falha ao inicializar o Listener Syslog UDP em {self.host}:{self.port}")
