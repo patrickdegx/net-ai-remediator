@@ -219,17 +219,25 @@ class WebhookEventServer:
 
     def iniciar(self, bloqueante: bool = True) -> None:
         # Cria o servidor HTTP multi-thread no host e porta configurados.
-        self._server = ThreadingHTTPServer((self.host, self.port), self._criar_handler())
-        logger.info(
-            f"Webhook escutando em http://{self.host}:{self.port}/webhook/evento "
-            f"(auth_token={'ativo' if self.token_autenticacao else 'desativado'}, "
-            f"filtro_ip={'ativo' if self.ips_permitidos else 'desativado'})"
-        )
+        try:
+            self._server = ThreadingHTTPServer((self.host, self.port), self._criar_handler())
+            logger.info(
+                f"Webhook escutando em http://{self.host}:{self.port}/webhook/evento "
+                f"(auth_token={'ativo' if self.token_autenticacao else 'desativado'}, "
+                f"filtro_ip={'ativo' if self.ips_permitidos else 'desativado'})"
+            )
+        except Exception:
+            logger.exception(f"Falha ao inicializar o Webhook em http://{self.host}:{self.port}")
+            self._server = None
+            raise
+
         if bloqueante:
             try:
                 self._server.serve_forever()
             except KeyboardInterrupt:
                 logger.info("Webhook interrompido pelo usuário.")
+            except Exception:
+                logger.exception("Erro inesperado durante a execução do loop do Webhook.")
             finally:
                 self.parar()
         else:
@@ -238,11 +246,22 @@ class WebhookEventServer:
             self._thread.start()
 
     def parar(self) -> None:
-        if self._server:
-            self._server.shutdown()
-            self._server.server_close()
-            self._server = None
-            logger.info("Webhook encerrado.")
+        servidor = self._server
+        if not servidor:
+            return
+
+        self._server = None
+        try:
+            servidor.shutdown()
+        except Exception:
+            logger.exception("Erro ao interromper o loop do Webhook durante o shutdown.")
+
+        try:
+            servidor.server_close()
+        except Exception:
+            logger.exception("Erro ao fechar o socket do Webhook durante o server_close.")
+
+        logger.info("Webhook encerrado.")
 
 
 class _ReusableUDPServer(socketserver.UDPServer):
