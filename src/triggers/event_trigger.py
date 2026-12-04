@@ -426,7 +426,15 @@ class SyslogUDPServer:
                     f"Evento Syslog UDP recebido | origem_ip={ip_remetente} | equipamento={evento['equipamento']}"
                 )
                 if servidor_ref.callback_evento:
-                    servidor_ref.callback_evento(evento)
+                    try:
+                        servidor_ref.callback_evento(evento)
+                        logger.debug(
+                            f"Callback Syslog UDP concluído | origem_ip={ip_remetente} | equipamento={evento['equipamento']}"
+                        )
+                    except Exception:
+                        logger.exception(
+                            f"Falha ao executar callback do Syslog UDP | origem_ip={ip_remetente} | equipamento={evento['equipamento']}"
+                        )
 
         try:
             self._server = _ReusableUDPServer((self.host, self.port), SyslogHandler)
