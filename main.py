@@ -39,6 +39,23 @@ def _instancia_aws_manager(config: AppConfig) -> Optional[AWSManager]:
         return None
 
 
+def _preparar_aws_manager(config: AppConfig) -> Optional[AWSManager]:
+    # Instancia o AWSManager e garante uma única vez os recursos base (tabela, bucket, fila e tópico).
+    logger = logging.getLogger("MainPipeline")
+    aws = _instancia_aws_manager(config)
+    if aws is None:
+        return None
+
+    try:
+        aws.criar_bucket(config.s3_bucket)
+        aws.criar_fila(config.sqs_queue_name)
+        aws.criar_topico_alertas(config.sns_topic_name)
+    except Exception as exc:
+        logger.warning(f"Falha ao preparar recursos base na AWS/LocalStack: {exc}")
+
+    return aws
+
+
 def executar_pipeline(
     tipo_driver: str = "simulador",
     log_bruto_externo: Optional[str] = None,
@@ -47,16 +64,17 @@ def executar_pipeline(
     device_type: str = "cisco_ios",
     secret_name: Optional[str] = None,
     aws_manager: Optional[AWSManager] = None,
+    config: Optional[AppConfig] = None,
 ) -> IncidenteRede:
     # Cria o logger específico da orquestração principal.
     logger = logging.getLogger("MainPipeline")
 
-    # Carrega as configurações centralizadas (endpoints, nomes de recursos AWS e parâmetros do Ollama).
-    config = AppConfig()
-    logger.info(f"Iniciando pipeline | Endpoint LocalStack: {config.localstack_endpoint}")
+    # Usa a configuração recebida ou carrega os padrões centralizados do AppConfig.
+    cfg = config if config is not None else AppConfig()
+    logger.info(f"Iniciando pipeline | Endpoint LocalStack: {cfg.localstack_endpoint}")
 
     # Inicializa AWSManager se não tiver sido injetado externamente, para uso em RAG e/ou Secrets Manager.
-    aws: Optional[AWSManager] = aws_manager if aws_manager is not None else _instancia_aws_manager(config)
+    aws: Optional[AWSManager] = aws_manager if aws_manager is not None else _instancia_aws_manager(cfg)
 
     # Define o nome inicial do equipamento priorizando o valor recebido por evento externo, se houver.
     nome_eq_inicial = (equipamento_externo or "router-borda-sp01").strip() or "router-borda-sp01"
@@ -126,14 +144,11 @@ def executar_pipeline(
     )
 
     # Busca incidentes anteriores do mesmo equipamento para contexto RAG caso a conexão AWS esteja ativa.
-    queue_url = None
-    topic_arn = None
     historico_recente = None
-
     if aws is not None:
         try:
             historico_recente = aws.buscar_historico_equipamento(
-                table_name=config.dynamodb_table,
+                table_name=cfg.dynamodb_table,
                 equipamento=incidente.equipamento,
                 limite=5,
             )
@@ -143,8 +158,8 @@ def executar_pipeline(
 
     # Instancia o analisador de IA (Ollama) e executa o diagnóstico usando o log e o histórico RAG.
     analyzer = NetworkAIAnalyzer(
-        modelo=config.ollama_model,
-        ollama_url=config.ollama_url,
+        modelo=cfg.ollama_model,
+        ollama_url=cfg.ollama_url,
     )
     resultado_ia = analyzer.analisar_log_rede(
         log_bruto=contexto_analise_ia,
@@ -167,10 +182,10 @@ def executar_pipeline(
     # Persiste relatório no S3, grava registro no DynamoDB, publica no SQS e dispara alerta SNS se crítico/alto.
     if aws is not None:
         try:
-            # Garante que os recursos básicos (bucket, fila e tópico) existam antes de publicar.
-            aws.criar_bucket(config.s3_bucket)
-            queue_url = aws.criar_fila(config.sqs_queue_name)
-            topic_arn = aws.criar_topico_alertas(config.sns_topic_name)
+            # Garante que os recursos básicos existam caso alguém chame executar_pipeline direto em teste.
+            aws.criar_bucket(cfg.s3_bucket)
+            queue_url = aws.criar_fila(cfg.sqs_queue_name)
+            topic_arn = aws.criar_topico_alertas(cfg.sns_topic_name)
 
             # Monta o JSON do relatório do incidente, anexando os dados estruturados do TextFSM quando existirem.
             payload_relatorio = {
@@ -192,7 +207,7 @@ def executar_pipeline(
             )
             if aws.enviar_conteudo_texto(
                 conteudo=relatorio_json,
-                bucket_name=config.s3_bucket,
+                bucket_name=cfg.s3_bucket,
                 object_name=s3_key,
                 content_type="application/json",
             ):
@@ -200,7 +215,7 @@ def executar_pipeline(
 
             # Registra o incidente na tabela do DynamoDB apontando para o relatório no S3.
             aws.registrar_incidente(
-                table_name=config.dynamodb_table,
+                table_name=cfg.dynamodb_table,
                 incidente_id=incidente.incidente_id,
                 equipamento=incidente.equipamento,
                 severidade=incidente.severidade,
@@ -244,7 +259,7 @@ def executar_pipeline(
         if aws is not None:
             try:
                 aws.atualizar_status_incidente(
-                    table_name=config.dynamodb_table,
+                    table_name=cfg.dynamodb_table,
                     incidente_id=incidente.incidente_id,
                     novo_status=incidente.status,
                 )
@@ -265,6 +280,8 @@ def _processar_evento_gatilho(
     ip_equipamento: Optional[str] = None,
     device_type: str = "cisco_ios",
     secret_name: Optional[str] = None,
+    aws_manager: Optional[AWSManager] = None,
+    config: Optional[AppConfig] = None,
 ) -> IncidenteRede:
     # Adapta o dicionário de evento recebido pelo gatilho para os parâmetros do executar_pipeline.
     return executar_pipeline(
@@ -274,6 +291,8 @@ def _processar_evento_gatilho(
         ip_equipamento=evento.get("ip") or ip_equipamento,
         device_type=evento.get("device_type") or device_type,
         secret_name=evento.get("secret_name") or secret_name,
+        aws_manager=aws_manager,
+        config=config,
     )
 
 
@@ -326,9 +345,11 @@ def _parse_args() -> argparse.Namespace:
 
 
 if __name__ == "__main__":
-    # Inicializa os logs, lê os argumentos CLI e dispara o modo escolhido (webhook, syslog ou execução direta).
+    # Inicializa os logs, lê argumentos, prepara os recursos AWS uma vez e dispara o modo escolhido.
     configurar_logging()
     args = _parse_args()
+    config = AppConfig()
+    aws_compartilhado = _preparar_aws_manager(config)
 
     if args.webhook:
         servidor_http = WebhookEventServer(
@@ -339,6 +360,8 @@ if __name__ == "__main__":
                 ip_equipamento=args.ip,
                 device_type=args.device_type,
                 secret_name=args.secret_name,
+                aws_manager=aws_compartilhado,
+                config=config,
             ),
         )
         servidor_http.iniciar(bloqueante=True)
@@ -351,6 +374,8 @@ if __name__ == "__main__":
                 ip_equipamento=args.ip,
                 device_type=args.device_type,
                 secret_name=args.secret_name,
+                aws_manager=aws_compartilhado,
+                config=config,
             ),
         )
         servidor_syslog.iniciar(bloqueante=True)
@@ -360,5 +385,9 @@ if __name__ == "__main__":
             ip_equipamento=args.ip,
             device_type=args.device_type,
             secret_name=args.secret_name,
+            aws_manager=aws_compartilhado,
+            config=config,
         )
-        print(f"\nResumo final: {incidente_final}")[cite: 3]
+        print(f"\nResumo final: {incidente_final}")
+
+#git commit -m "refactor(main): reutiliza AWSManager e AppConfig nos gatilhos de evento"
