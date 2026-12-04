@@ -10,6 +10,8 @@ from typing import Any, Callable, Dict, Iterable, Optional, Set
 
 # Logger dedicado do módulo de gatilhos para rastrear eventos, bloqueios e ciclo de vida dos servidores.
 logger = logging.getLogger("EventTrigger")
+# Limite máximo de tamanho do corpo da requisição HTTP (1 MB) para evitar payloads exagerados.
+MAX_PAYLOAD_BYTES = 1024 * 1024
 
 
 def _normalizar_ips_permitidos(ips_permitidos: Optional[Iterable[str]]) -> Optional[Set[str]]:
@@ -164,8 +166,24 @@ class WebhookEventServer:
                         self._enviar_json(404, {"erro": "Rota não encontrada"})
                         return
 
-                    # Lê o corpo da requisição com base no Content-Length.
-                    tamanho = int(self.headers.get("Content-Length", "0"))
+                    # Lê o tamanho do corpo pelo header Content-Length e valida antes de chamar rfile.read().
+                    raw_length = self.headers.get("Content-Length", "0")
+                    try:
+                        tamanho = int(str(raw_length).strip())
+                    except (ValueError, TypeError):
+                        # HTTP 400 Bad Request: cabeçalho Content-Length não é um número inteiro válido.
+                        self._enviar_json(400, {"erro": "Cabeçalho Content-Length inválido."})
+                        return
+
+                    if tamanho < 0:
+                        self._enviar_json(400, {"erro": "Cabeçalho Content-Length não pode ser negativo."})
+                        return
+
+                    if tamanho > MAX_PAYLOAD_BYTES:
+                        # HTTP 413 Content Too Large: evita alocar memória para payloads gigantes inesperados.
+                        self._enviar_json(413, {"erro": "Payload excede o tamanho máximo permitido."})
+                        return
+
                     corpo_bruto = self.rfile.read(tamanho).decode("utf-8", errors="replace")
 
                     try:
