@@ -129,72 +129,87 @@ class WebhookEventServer:
                 self.wfile.write(json.dumps(payload, ensure_ascii=False).encode("utf-8"))
 
             def do_POST(self):
-                # Normalizamos o atributo a cada requisição para suportar alterações dinâmicas
-                # (inclusive se alguém atribuir uma lista ou set diretamente ao atributo após iniciar).
-                ips_autorizados = _normalizar_ips_permitidos(servidor_ref.ips_permitidos)
-                token_bruto = servidor_ref.token_autenticacao
-                token_esperado = token_bruto.strip() if isinstance(token_bruto, str) and token_bruto.strip() else None
-
-                # 1. Filtro opcional por IP de origem.
-                # self.client_address no BaseHTTPRequestHandler é uma tupla (ip_cliente, porta_cliente).
                 ip_cliente = self.client_address[0] if self.client_address else None
-                if not _ip_esta_permitido(ip_cliente, ips_autorizados):
-                    logger.warning(f"Webhook bloqueado: IP de origem não autorizado ({ip_cliente}).")
-                    # HTTP 403 Forbidden: o cliente foi identificado, mas o IP não tem permissão.
-                    self._enviar_json(403, {"erro": "Origem (IP) não autorizada."})
-                    return
-
-                # 2. Autenticação opcional por token no header `X-Webhook-Token`.
-                if token_esperado:
-                    token_recebido = (self.headers.get("X-Webhook-Token") or "").strip()
-                    # hmac.compare_digest faz comparação em tempo constante para reduzir risco de
-                    # timing attack (ataque que tenta adivinhar o token medindo o tempo de resposta).
-                    if not token_recebido or not hmac.compare_digest(token_recebido, token_esperado):
-                        logger.warning(f"Webhook bloqueado: token inválido ou ausente (IP={ip_cliente}).")
-                        # HTTP 401 Unauthorized: credencial ausente ou inválida.
-                        self._enviar_json(401, {"erro": "Não autorizado: token inválido ou ausente."})
-                        return
-
-                # 3. Validação da rota HTTP aceita.
-                if self.path not in ("/webhook/evento", "/evento"):
-                    self._enviar_json(404, {"erro": "Rota não encontrada"})
-                    return
-
-                # Lê o corpo da requisição com base no Content-Length.
-                tamanho = int(self.headers.get("Content-Length", "0"))
-                corpo_bruto = self.rfile.read(tamanho).decode("utf-8", errors="replace")
 
                 try:
-                    payload = json.loads(corpo_bruto) if corpo_bruto else {}
-                except json.JSONDecodeError:
-                    # Se enviarem texto puro no POST, trata como log bruto direto.
-                    payload = {"log": corpo_bruto}
+                    # Normalizamos o atributo a cada requisição para suportar alterações dinâmicas
+                    # (inclusive se alguém atribuir uma lista ou set diretamente ao atributo após iniciar).
+                    ips_autorizados = _normalizar_ips_permitidos(servidor_ref.ips_permitidos)
+                    token_bruto = servidor_ref.token_autenticacao
+                    token_esperado = (
+                        token_bruto.strip() if isinstance(token_bruto, str) and token_bruto.strip() else None
+                    )
 
-                # Aceita diferentes nomes de campo para facilitar integração com sistemas externos.
-                log_msg = payload.get("log") or payload.get("log_bruto") or payload.get("mensagem") or ""
-                if not str(log_msg).strip():
-                    self._enviar_json(400, {"erro": "Campo 'log' (ou 'log_bruto') é obrigatório."})
-                    return
+                    # 1. Filtro opcional por IP de origem.
+                    # self.client_address no BaseHTTPRequestHandler é uma tupla (ip_cliente, porta_cliente).
+                    if not _ip_esta_permitido(ip_cliente, ips_autorizados):
+                        logger.warning(f"Webhook bloqueado: IP de origem não autorizado ({ip_cliente}).")
+                        # HTTP 403 Forbidden: o cliente foi identificado, mas o IP não tem permissão.
+                        self._enviar_json(403, {"erro": "Origem (IP) não autorizada."})
+                        return
 
-                evento = normalizar_evento(
-                    log_bruto=str(log_msg),
-                    equipamento=payload.get("equipamento") or payload.get("host"),
-                    origem="webhook",
-                )
-                logger.info(f"Evento Webhook recebido | origem_ip={ip_cliente} | equipamento={evento['equipamento']}")
+                    # 2. Autenticação opcional por token no header `X-Webhook-Token`.
+                    if token_esperado:
+                        token_recebido = (self.headers.get("X-Webhook-Token") or "").strip()
+                        # hmac.compare_digest faz comparação em tempo constante para reduzir risco de
+                        # timing attack (ataque que tenta adivinhar o token medindo o tempo de resposta).
+                        if not token_recebido or not hmac.compare_digest(token_recebido, token_esperado):
+                            logger.warning(f"Webhook bloqueado: token inválido ou ausente (IP={ip_cliente}).")
+                            # HTTP 401 Unauthorized: credencial ausente ou inválida.
+                            self._enviar_json(401, {"erro": "Não autorizado: token inválido ou ausente."})
+                            return
 
-                # Dispara o callback do pipeline (se houver) e tenta extrair incidente_id caso exista.
-                resultado = None
-                if servidor_ref.callback_evento:
-                    resultado = servidor_ref.callback_evento(evento)
+                    # 3. Validação da rota HTTP aceita.
+                    if self.path not in ("/webhook/evento", "/evento"):
+                        self._enviar_json(404, {"erro": "Rota não encontrada"})
+                        return
 
-                resposta = {
-                    "status": "aceito",
-                    "equipamento": evento["equipamento"],
-                    "incidente_id": getattr(resultado, "incidente_id", None),
-                }
-                # HTTP 202 Accepted: evento recebido e encaminhado para processamento.
-                self._enviar_json(202, resposta)
+                    # Lê o corpo da requisição com base no Content-Length.
+                    tamanho = int(self.headers.get("Content-Length", "0"))
+                    corpo_bruto = self.rfile.read(tamanho).decode("utf-8", errors="replace")
+
+                    try:
+                        payload = json.loads(corpo_bruto) if corpo_bruto else {}
+                    except json.JSONDecodeError:
+                        # Se enviarem texto puro no POST, trata como log bruto direto.
+                        payload = {"log": corpo_bruto}
+
+                    # Aceita diferentes nomes de campo para facilitar integração com sistemas externos.
+                    log_msg = payload.get("log") or payload.get("log_bruto") or payload.get("mensagem") or ""
+                    if not str(log_msg).strip():
+                        self._enviar_json(400, {"erro": "Campo 'log' (ou 'log_bruto') é obrigatório."})
+                        return
+
+                    evento = normalizar_evento(
+                        log_bruto=str(log_msg),
+                        equipamento=payload.get("equipamento") or payload.get("host"),
+                        origem="webhook",
+                    )
+                    logger.info(
+                        f"Evento Webhook recebido | origem_ip={ip_cliente} | equipamento={evento['equipamento']}"
+                    )
+
+                    # Dispara o callback do pipeline (se houver) e tenta extrair incidente_id caso exista.
+                    resultado = None
+                    if servidor_ref.callback_evento:
+                        resultado = servidor_ref.callback_evento(evento)
+
+                    resposta = {
+                        "status": "aceito",
+                        "equipamento": evento["equipamento"],
+                        "incidente_id": getattr(resultado, "incidente_id", None),
+                    }
+                    # HTTP 202 Accepted: evento recebido e encaminhado para processamento.
+                    self._enviar_json(202, resposta)
+
+                except Exception:
+                    # Registra stack trace completo sem derrubar o servidor nem a thread da requisição.
+                    logger.exception(f"Erro inesperado ao processar POST no Webhook | origem_ip={ip_cliente}")
+                    try:
+                        self._enviar_json(500, {"erro": "Erro interno ao processar evento."})
+                    except Exception:
+                        # Se a conexão já caiu ou o socket fechou, apenas registra sem estourar.
+                        logger.debug(f"Falha ao enviar resposta HTTP 500 para origem_ip={ip_cliente}.")
 
             def log_message(self, format, *args):
                 # Redireciona logs HTTP internos para o logger do módulo em nível DEBUG para não poluir o console.
