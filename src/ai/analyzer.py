@@ -2,8 +2,8 @@ import json
 import logging
 import re
 from typing import Any, Dict, Optional
-
 import requests
+from core.config import normalizar_ollama_url
 
 logger = logging.getLogger("AIAnalyzer")
 
@@ -50,9 +50,7 @@ class NetworkAIAnalyzer:
     ):
         self.modelo = modelo
         url_limpa = (ollama_url or "http://localhost:11434/api/generate").strip().rstrip("/")
-        if not url_limpa.endswith("/api/generate"):
-            url_limpa = f"{url_limpa}/api/generate"
-        self.ollama_url = url_limpa
+        self.ollama_url = normalizar_ollama_url(ollama_url)
         logger.info(
             f"AI Analyzer inicializado com o modelo '{self.modelo}' (Ollama), "
             f"url='{self.ollama_url}', suporte a RAG e validação de comandos ativa."

@@ -8,6 +8,19 @@ import os
 from dataclasses import dataclass
 
 
+
+# URL padrão do endpoint de geração do Ollama quando nenhuma URL é informada.
+DEFAULT_OLLAMA_URL = "http://localhost:11434/api/generate"
+
+# Função única para centralizar a regra de normalizar a url do modelo Ollama 
+
+def normalizar_ollama_url(url: str | None) -> str:
+    url_limpa = (url or DEFAULT_OLLAMA_URL).strip().rstrip("/")
+    if not url_limpa.endswith("/api/generate"):
+        url_limpa = f"{url_limpa}/api/generate"
+    return url_limpa
+
+
 # Função auxiliar para resolver a região AWS sem conflito entre AWS_REGION e
 # AWS_DEFAULT_REGION (usando "us-east-1" como fallback seguro).
 def _resolver_regiao_aws() -> str:
@@ -40,13 +53,11 @@ class AppConfig:
     ollama_url: str = os.getenv("OLLAMA_URL", "http://localhost:11434/api/generate")
 
     def __post_init__(self) -> None:
-        # Como a dataclass é frozen=True, usamos object.__setattr__ para normalizar
-        # a URL uma única vez após a inicialização, evitando duplicar /api/generate.
-        url_padrao = "http://localhost:11434/api/generate"
-        url_limpa = (self.ollama_url or url_padrao).strip().rstrip("/")
-        if not url_limpa.endswith("/api/generate"):
-            url_limpa = f"{url_limpa}/api/generate"
-        object.__setattr__(self, "ollama_url", url_limpa)
+        # Como a dataclass tem frozen=True, o Python bloqueia fazer `self.ollama_url = ...`
+        # depois que o objeto é criado. Por isso usamos `object.__setattr__`.
+        # Aqui chamamos a função `normalizar_ollama_url` para limpar a URL e garantir
+        # que ela termine em `/api/generate` sem duplicar se já tiver.
+        object.__setattr__(self, "ollama_url", normalizar_ollama_url(self.ollama_url))
 
     # @property faz um método se comportar como um atributo somente leitura:
     # você acessa `config.localstack_endpoint` (sem parênteses), e ele monta a URL
