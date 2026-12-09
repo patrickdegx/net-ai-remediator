@@ -6,6 +6,7 @@ import string
 from typing import Any, Dict, List, Optional
 
 import boto3
+from boto3.dynamodb.types import TypeDeserializer
 from botocore.config import Config
 from botocore.exceptions import ClientError
 from dotenv import load_dotenv
@@ -73,6 +74,7 @@ class AWSManager:
         self.secrets_client = boto3.client("secretsmanager", **client_kwargs)
         self.sqs_client = boto3.client("sqs", **client_kwargs)
         self.sns_client = boto3.client("sns", **client_kwargs)
+        self._deserializer = TypeDeserializer()
 
         logger.info(
             f"AWSManager inicializado | env={self.app_env} | region={self.region_name} | "
@@ -118,12 +120,17 @@ class AWSManager:
         if object_name is None:
             object_name = file_name
 
-        extra_args: Dict[str, Any] = {}
-        if metadata:
-            extra_args["Metadata"] = metadata
-
         try:
-            self.s3_client.upload_file(file_name, bucket_name, object_name, ExtraArgs=extra_args)
+            if metadata:
+                self.s3_client.upload_file(
+                    file_name,
+                    bucket_name,
+                    object_name,
+                    ExtraArgs={"Metadata": metadata},
+                )
+            else:
+                self.s3_client.upload_file(file_name, bucket_name, object_name)
+
             logger.info(f"Arquivo '{file_name}' enviado para '{bucket_name}/{object_name}'.")
             return True
         except Exception as e:
@@ -228,6 +235,9 @@ class AWSManager:
             if e.response["Error"]["Code"] in ("404", "NoSuchKey"):
                 return False
             logger.error(f"Erro AWS ao verificar existência de '{object_name}': {e}")
+            return False
+        except Exception as e:
+            logger.error(f"Erro inesperado ao verificar existência de '{object_name}': {e}")
             return False
 
     def obter_metadados(self, bucket_name: str, object_name: str) -> Optional[Dict[str, str]]:
@@ -345,8 +355,7 @@ class AWSManager:
                 logger.warning(f"Incidente '{incidente_id}' não encontrado na tabela '{table_name}'.")
                 return None
 
-            # Converte o formato tipado do DynamoDB ({'S': 'valor'}) para dicionário padrão
-            dados_limpos = {k: list(v.values())[0] for k, v in item.items()}
+            dados_limpos = {k: self._deserializer.deserialize(v) for k, v in item.items()}
             logger.info(f"Incidente '{incidente_id}' recuperado com sucesso.")
             return dados_limpos
         except Exception as e:
@@ -368,7 +377,6 @@ class AWSManager:
         except Exception as e:
             logger.error(f"Erro ao atualizar status do incidente '{incidente_id}': {e}")
             return False
-
 
     def buscar_historico_equipamento(
         self,
@@ -393,7 +401,7 @@ class AWSManager:
                 return []
 
             historico_limpo = [
-                {k: list(v.values())[0] for k, v in item.items()}
+                {k: self._deserializer.deserialize(v) for k, v in item.items()}
                 for item in itens_brutos
             ]
             # Ordena por incidente_id (formato INC-AAAAMMDD-HHMMSS-...) e mantém os mais recentes
