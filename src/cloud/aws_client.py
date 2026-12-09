@@ -277,10 +277,22 @@ class AWSManager:
                 ],
                 AttributeDefinitions=[
                     {"AttributeName": "incidente_id", "AttributeType": "S"},  # String
+                    {"AttributeName": "equipamento", "AttributeType": "S"},   # Chave do GSI
+                ],
+                GlobalSecondaryIndexes=[
+                    {
+                        "IndexName": "equipamento-index",
+                        "KeySchema": [
+                            {"AttributeName": "equipamento", "KeyType": "HASH"},
+                        ],
+                        "Projection": {
+                            "ProjectionType": "ALL",
+                        },
+                    }
                 ],
                 BillingMode="PAY_PER_REQUEST",
             )
-            logger.info(f"Tabela DynamoDB '{table_name}' criada com sucesso.")
+            logger.info(f"Tabela DynamoDB '{table_name}' criada com sucesso (índice 'equipamento-index').")
             return True
         except ClientError as e:
             if e.response["Error"]["Code"] == "ResourceInUseException":
@@ -357,6 +369,7 @@ class AWSManager:
             logger.error(f"Erro ao atualizar status do incidente '{incidente_id}': {e}")
             return False
 
+
     def buscar_historico_equipamento(
         self,
         table_name: str,
@@ -368,9 +381,10 @@ class AWSManager:
             return []
 
         try:
-            response = self.dynamodb_client.scan(
+            response = self.dynamodb_client.query(
                 TableName=table_name,
-                FilterExpression="equipamento = :eq",
+                IndexName="equipamento-index",
+                KeyConditionExpression="equipamento = :eq",
                 ExpressionAttributeValues={":eq": {"S": equipamento}},
             )
             itens_brutos = response.get("Items", [])
