@@ -2,3 +2,5 @@ __pycache__/
 *.py[cod]
 .env
 snapshot*.txt
+# Logs de auditoria e execução
+logs/
