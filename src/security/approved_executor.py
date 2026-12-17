@@ -16,6 +16,8 @@ def executar_acao_aprovada(
     """
     Executa uma ação somente após validar e consumir
     uma aprovação humana correspondente.
+
+    Registra a tentativa e o resultado da execução.
     """
 
     # Reserva a aprovação atomicamente antes da execução.
@@ -25,10 +27,38 @@ def executar_acao_aprovada(
         acao_id=acao_id,
     )
 
+    # Registra a tentativa antes de chamar o driver.
+    try:
+        approval_manager.registrar_evento_auditoria(
+            evento="EXECUTION_ATTEMPTED",
+            equipamento=equipamento,
+            incidente_id=solicitacao.incidente_id,
+            approval_request_id=request_id,
+            acao_id=acao_id,
+            responsavel=solicitacao.responsavel,
+            detalhes={
+                "status": "EM_EXECUCAO",
+            },
+        )
+    except Exception:
+        logger.exception(
+            "Não foi possível registrar a tentativa de execução. "
+            "A ação não será executada | Solicitação=%s",
+            request_id,
+        )
+
+        approval_manager.finalizar_execucao(
+            request_id=request_id,
+            sucesso=False,
+            justificativa="Falha ao registrar auditoria antes da execução.",
+        )
+        raise
+
     try:
         sucesso = bool(
             driver.aplicar_remediacao(solicitacao.comando)
         )
+
         justificativa = (
             None
             if sucesso
@@ -44,12 +74,45 @@ def executar_acao_aprovada(
             request_id,
         )
 
-    # Finaliza a solicitação fora do bloco de execução.
+    # Atualiza o estado da solicitação.
     approval_manager.finalizar_execucao(
         request_id=request_id,
         sucesso=sucesso,
         justificativa=justificativa,
     )
+
+    # Registra o resultado final.
+    evento_final = (
+        "EXECUTION_SUCCEEDED"
+        if sucesso
+        else "EXECUTION_FAILED"
+    )
+
+    try:
+        approval_manager.registrar_evento_auditoria(
+            evento=evento_final,
+            equipamento=equipamento,
+            incidente_id=solicitacao.incidente_id,
+            approval_request_id=request_id,
+            acao_id=acao_id,
+            responsavel=solicitacao.responsavel,
+            detalhes={
+                "status": (
+                    "EXECUTADA"
+                    if sucesso
+                    else "FALHA_EXECUCAO"
+                ),
+                "justificativa": justificativa,
+            },
+        )
+    except Exception:
+        # A execução já aconteceu. Não podemos desfazê-la
+        # nem alterar seu resultado por uma falha posterior de auditoria.
+        logger.exception(
+            "Falha ao registrar resultado da execução na auditoria | "
+            "Solicitação=%s",
+            request_id,
+        )
 
     if sucesso:
         logger.info(
