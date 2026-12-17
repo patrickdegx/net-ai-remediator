@@ -6,6 +6,7 @@ from threading import RLock
 from typing import Dict, List, Optional
 from uuid import uuid4
 
+from src.security.audit_logger import AuditLogger
 from src.security.policy_engine import (
     Decision,
     avaliar_acao,
@@ -39,13 +40,18 @@ class ApprovalRequest:
 
 class ApprovalManager:
     """
-    Gerencia solicitações de aprovação humana
-    e controla o ciclo de execução autorizado.
+    Gerencia solicitações de aprovação humana,
+    controla o ciclo de execução autorizado
+    e registra os eventos de auditoria.
     """
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        audit_logger: Optional[AuditLogger] = None,
+    ) -> None:
         self._solicitacoes: Dict[str, ApprovalRequest] = {}
         self._lock = RLock()
+        self.audit_logger = audit_logger or AuditLogger()
 
     @staticmethod
     def _agora() -> str:
@@ -57,6 +63,10 @@ class ApprovalManager:
             raise ValueError(f"{campo} é obrigatório.")
 
         return valor.strip()
+
+    def registrar_evento_auditoria(self, **dados):
+        """Centraliza o acesso ao logger utilizado pelo manager."""
+        return self.audit_logger.registrar_evento(**dados)
 
     def solicitar_aprovacao(
         self,
@@ -109,6 +119,16 @@ class ApprovalManager:
         )
 
         with self._lock:
+            self.registrar_evento_auditoria(
+                evento="APPROVAL_REQUESTED",
+                equipamento=equipamento,
+                incidente_id=incidente_id,
+                approval_request_id=solicitacao.request_id,
+                acao_id=acao_id,
+                responsavel=solicitante,
+                detalhes={"status": ApprovalStatus.PENDING.value},
+            )
+
             self._solicitacoes[solicitacao.request_id] = solicitacao
 
         return solicitacao
@@ -161,6 +181,19 @@ class ApprovalManager:
                 justificativa=justificativa,
             )
 
+            self.registrar_evento_auditoria(
+                evento="APPROVAL_GRANTED",
+                equipamento=solicitacao.equipamento,
+                incidente_id=solicitacao.incidente_id,
+                approval_request_id=request_id,
+                acao_id=solicitacao.acao_id,
+                responsavel=responsavel,
+                detalhes={
+                    "status": ApprovalStatus.APPROVED.value,
+                    "justificativa": justificativa,
+                },
+            )
+
             self._solicitacoes[request_id] = atualizada
             return atualizada
 
@@ -193,6 +226,19 @@ class ApprovalManager:
                 atualizado_em=self._agora(),
                 responsavel=responsavel,
                 justificativa=justificativa,
+            )
+
+            self.registrar_evento_auditoria(
+                evento="APPROVAL_REJECTED",
+                equipamento=solicitacao.equipamento,
+                incidente_id=solicitacao.incidente_id,
+                approval_request_id=request_id,
+                acao_id=solicitacao.acao_id,
+                responsavel=responsavel,
+                detalhes={
+                    "status": ApprovalStatus.REJECTED.value,
+                    "justificativa": justificativa,
+                },
             )
 
             self._solicitacoes[request_id] = atualizada
@@ -297,9 +343,7 @@ class ApprovalManager:
         sucesso: bool,
         justificativa: Optional[str] = None,
     ) -> ApprovalRequest:
-        """
-        Registra o resultado de uma execução previamente reservada.
-        """
+        """Registra o resultado de uma execução previamente reservada."""
 
         with self._lock:
             solicitacao = self._obter_solicitacao(request_id)
