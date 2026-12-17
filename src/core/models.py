@@ -19,4 +19,5 @@ class IncidenteRede:
     acao_id: Optional[str]
     s3_key: Optional[str] = None
     status: str = "PENDENTE"
-
+    approval_request_id: Optional[str] = None
+    

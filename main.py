@@ -246,19 +246,96 @@ def executar_pipeline(
                 decisao = Decision.BLOCK
                 incidente.status = "BLOQUEADO"
 
+                approvals.registrar_evento_auditoria(
+                    evento="POLICY_BLOCKED",
+                    equipamento=incidente.equipamento,
+                    incidente_id=incidente.incidente_id,
+                    acao_id=incidente.acao_id,
+                    detalhes={
+                        "motivo": (
+                            "Ação sem comando autorizado no catálogo."
+                        ),
+                    },
+                )
+
             else:
+                # Registra a tentativa antes de executar qualquer comando.
                 try:
-                    if driver.aplicar_remediacao(comando):
-                        incidente.status = "REMEDIADO"
-                    else:
-                        incidente.status = "FALHA_REMEDIACAO"
+                    approvals.registrar_evento_auditoria(
+                        evento="EXECUTION_ATTEMPTED",
+                        equipamento=incidente.equipamento,
+                        incidente_id=incidente.incidente_id,
+                        acao_id=incidente.acao_id,
+                        responsavel="pipeline",
+                        detalhes={
+                            "origem": "AUTO_APPROVE",
+                            "comando": comando,
+                        },
+                    )
 
                 except Exception:
                     logger.exception(
-                        "Falha ao executar ação do incidente %s",
+                        "Falha ao registrar auditoria antes da execução. "
+                        "Comando não será executado. Incidente=%s",
                         incidente.incidente_id,
                     )
-                    incidente.status = "FALHA_REMEDIACAO"
+                    incidente.status = "FALHA_AUDITORIA"
+
+                else:
+                    sucesso = False
+                    justificativa = None
+
+                    try:
+                        sucesso = bool(
+                            driver.aplicar_remediacao(comando)
+                        )
+
+                        if not sucesso:
+                            justificativa = (
+                                "O driver informou falha na execução."
+                            )
+
+                    except Exception as exc:
+                        justificativa = f"Erro de execução: {exc}"
+
+                        logger.exception(
+                            "Falha ao executar ação automática. "
+                            "Incidente=%s",
+                            incidente.incidente_id,
+                        )
+
+                    incidente.status = (
+                        "REMEDIADO"
+                        if sucesso
+                        else "FALHA_REMEDIACAO"
+                    )
+
+                    # Registra o resultado da execução.
+                    try:
+                        approvals.registrar_evento_auditoria(
+                            evento=(
+                                "EXECUTION_SUCCEEDED"
+                                if sucesso
+                                else "EXECUTION_FAILED"
+                            ),
+                            equipamento=incidente.equipamento,
+                            incidente_id=incidente.incidente_id,
+                            acao_id=incidente.acao_id,
+                            responsavel="pipeline",
+                            detalhes={
+                                "origem": "AUTO_APPROVE",
+                                "comando": comando,
+                                "status": incidente.status,
+                                "justificativa": justificativa,
+                            },
+                        )
+
+                    except Exception:
+                        logger.exception(
+                            "Falha ao registrar resultado da execução "
+                            "na auditoria. Incidente=%s",
+                            incidente.incidente_id,
+                        )
 
         elif decisao == Decision.REQUIRE_APPROVAL:
             try:
@@ -289,6 +366,21 @@ def executar_pipeline(
 
         else:
             incidente.status = "BLOQUEADO"
+
+            approvals.registrar_evento_auditoria(
+                evento="POLICY_BLOCKED",
+                equipamento=incidente.equipamento,
+                incidente_id=incidente.incidente_id,
+                acao_id=incidente.acao_id,
+                detalhes={
+                    "motivo": "Ação bloqueada pelo Policy Engine.",
+                    "decisao": (
+                        decisao.value
+                        if isinstance(decisao, Decision)
+                        else str(decisao)
+                    ),
+                },
+            )
 
     logger.info(
         "Política avaliada | Incidente=%s | Ação=%s | "
