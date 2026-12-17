@@ -14,6 +14,11 @@ from src.core.models import DiagnosticoIA, IncidenteRede
 from src.network.drivers import NetworkDriverFactory
 from src.triggers.event_trigger import SyslogUDPServer, WebhookEventServer
 from src.security.policy_engine import Decision, avaliar_acao, obter_comando
+from src.security.approval_manager import (
+    ApprovalManager,
+    ApprovalStatus,
+)
+from src.security.approved_executor import executar_acao_aprovada
 
 
 def configurar_logging() -> None:
@@ -66,11 +71,18 @@ def executar_pipeline(
     secret_name: Optional[str] = None,
     aws_manager: Optional[AWSManager] = None,
     config: Optional[AppConfig] = None,
+    approval_manager: Optional[ApprovalManager] = None,
 ) -> IncidenteRede:
 
     logger = logging.getLogger("MainPipeline")
-
     cfg = config if config is not None else AppConfig()
+
+    approvals = (
+        approval_manager
+        if approval_manager is not None
+        else ApprovalManager()
+    )
+
     logger.info(
         f"Iniciando pipeline | Endpoint LocalStack: {cfg.localstack_endpoint}"
     )
@@ -214,7 +226,6 @@ def executar_pipeline(
     incidente.acao_id = diagnostico_obj.acao_id
     incidente.status = "ANALISADO"
 
-    # Avaliação determinística da política de remediação.
     decisao = None
     comando = None
 
@@ -250,14 +261,38 @@ def executar_pipeline(
                     incidente.status = "FALHA_REMEDIACAO"
 
         elif decisao == Decision.REQUIRE_APPROVAL:
-            incidente.status = "AGUARDANDO_APROVACAO"
+            try:
+                solicitacao = approvals.solicitar_aprovacao(
+                    equipamento=incidente.equipamento,
+                    acao_id=incidente.acao_id,
+                    solicitante="pipeline",
+                    incidente_id=incidente.incidente_id,
+                )
+
+                incidente.approval_request_id = solicitacao.request_id
+                incidente.status = "AGUARDANDO_APROVACAO"
+
+                logger.info(
+                    "Solicitação de aprovação criada | "
+                    "Incidente=%s | Solicitação=%s",
+                    incidente.incidente_id,
+                    solicitacao.request_id,
+                )
+
+            except Exception:
+                logger.exception(
+                    "Falha ao criar solicitação de aprovação "
+                    "para o incidente %s",
+                    incidente.incidente_id,
+                )
+                incidente.status = "FALHA_SOLICITACAO_APROVACAO"
 
         else:
             incidente.status = "BLOQUEADO"
 
     logger.info(
         "Política avaliada | Incidente=%s | Ação=%s | "
-        "Decisão=%s | Status=%s",
+        "Decisão=%s | Status=%s | Solicitação=%s",
         incidente.incidente_id,
         incidente.acao_id,
         (
@@ -266,6 +301,7 @@ def executar_pipeline(
             else decisao
         ),
         incidente.status,
+        incidente.approval_request_id,
     )
 
     # Integração AWS/LocalStack.
@@ -291,6 +327,7 @@ def executar_pipeline(
                 "acao_id": incidente.acao_id,
                 "decisao": decisao_texto,
                 "status": incidente.status,
+                "approval_request_id": incidente.approval_request_id,
             }
 
             if dados_cli_parseados:
@@ -298,9 +335,7 @@ def executar_pipeline(
                     dados_cli_parseados
                 )
 
-            s3_key = (
-                f"relatorios/{incidente.incidente_id}.json"
-            )
+            s3_key = f"relatorios/{incidente.incidente_id}.json"
 
             relatorio_json = json.dumps(
                 payload_relatorio,
@@ -337,6 +372,7 @@ def executar_pipeline(
                         "acao_id": incidente.acao_id,
                         "decisao": decisao_texto,
                         "status": incidente.status,
+                        "approval_request_id": incidente.approval_request_id,
                     },
                 )
 
@@ -359,7 +395,8 @@ def executar_pipeline(
                         f"Diagnóstico: {incidente.diagnostico}\n"
                         f"Ação identificada: {incidente.acao_id}\n"
                         f"Decisão da política: {decisao_texto}\n"
-                        f"Status: {incidente.status}"
+                        f"Status: {incidente.status}\n"
+                        f"Solicitação: {incidente.approval_request_id}"
                     ),
                 )
 
@@ -385,6 +422,78 @@ def executar_pipeline(
     return incidente
 
 
+def executar_solicitacao_aprovada(
+    request_id: str,
+    approval_manager: ApprovalManager,
+    tipo_driver: str = "simulador",
+    ip_equipamento: Optional[str] = None,
+    device_type: str = "cisco_ios",
+    secret_name: Optional[str] = None,
+    aws_manager: Optional[AWSManager] = None,
+) -> bool:
+    """
+    Executa uma solicitação previamente aprovada.
+
+    Equipamento e ação são recuperados da própria solicitação,
+    nunca recebidos de uma entrada externa.
+    """
+
+    logger = logging.getLogger("MainPipeline")
+
+    solicitacao = approval_manager.obter_solicitacao(request_id)
+
+    if solicitacao is None:
+        raise ValueError("Solicitação de aprovação não encontrada.")
+
+    if solicitacao.status != ApprovalStatus.APPROVED:
+        raise PermissionError(
+            "A solicitação não está aprovada e não pode ser executada."
+        )
+
+    equipamento = solicitacao.equipamento
+    acao_id = solicitacao.acao_id
+
+    driver_normalizado = tipo_driver.strip().lower()
+
+    if driver_normalizado == "netmiko":
+        segredo_resolvido = (
+            secret_name or os.getenv("ROUTER_SECRET_NAME")
+        )
+
+        driver = NetworkDriverFactory.criar_driver(
+            tipo_driver,
+            nome_equipamento=equipamento,
+            ip=ip_equipamento,
+            device_type=device_type,
+            secret_name=segredo_resolvido,
+            aws_manager=aws_manager,
+        )
+    else:
+        driver = NetworkDriverFactory.criar_driver(
+            tipo_driver,
+            nome_equipamento=equipamento,
+        )
+
+    sucesso = executar_acao_aprovada(
+        approval_manager=approval_manager,
+        driver=driver,
+        request_id=request_id,
+        equipamento=equipamento,
+        acao_id=acao_id,
+    )
+
+    logger.info(
+        "Execução de solicitação aprovada finalizada | "
+        "Solicitação=%s | Equipamento=%s | Ação=%s | Sucesso=%s",
+        request_id,
+        equipamento,
+        acao_id,
+        sucesso,
+    )
+
+    return sucesso
+
+
 def _processar_evento_gatilho(
     evento: Dict[str, Any],
     tipo_driver: str = "simulador",
@@ -393,6 +502,7 @@ def _processar_evento_gatilho(
     secret_name: Optional[str] = None,
     aws_manager: Optional[AWSManager] = None,
     config: Optional[AppConfig] = None,
+    approval_manager: Optional[ApprovalManager] = None,
 ) -> IncidenteRede:
 
     return executar_pipeline(
@@ -404,6 +514,7 @@ def _processar_evento_gatilho(
         secret_name=evento.get("secret_name") or secret_name,
         aws_manager=aws_manager,
         config=config,
+        approval_manager=approval_manager,
     )
 
 
@@ -472,6 +583,10 @@ if __name__ == "__main__":
     config = AppConfig()
     aws_compartilhado = _preparar_aws_manager(config)
 
+    # Uma instância compartilhada mantém as solicitações
+    # disponíveis entre eventos durante a execução do processo.
+    approval_manager_compartilhado = ApprovalManager()
+
     if args.webhook:
         servidor_http = WebhookEventServer(
             port=args.webhook_port,
@@ -483,6 +598,7 @@ if __name__ == "__main__":
                 secret_name=args.secret_name,
                 aws_manager=aws_compartilhado,
                 config=config,
+                approval_manager=approval_manager_compartilhado,
             ),
         )
 
@@ -499,6 +615,7 @@ if __name__ == "__main__":
                 secret_name=args.secret_name,
                 aws_manager=aws_compartilhado,
                 config=config,
+                approval_manager=approval_manager_compartilhado,
             ),
         )
 
@@ -512,6 +629,7 @@ if __name__ == "__main__":
             secret_name=args.secret_name,
             aws_manager=aws_compartilhado,
             config=config,
+            approval_manager=approval_manager_compartilhado,
         )
 
         print(f"\nResumo final: {incidente_final}")

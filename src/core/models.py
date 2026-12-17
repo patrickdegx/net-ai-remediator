@@ -1,3 +1,4 @@
+
 from dataclasses import dataclass
 from typing import Optional
 
@@ -6,7 +7,7 @@ from typing import Optional
 class DiagnosticoIA:
     diagnostico: str
     severidade: str
-    comando_remediacao: str
+    acao_id: Optional[str]
 
 
 @dataclass
@@ -15,6 +16,7 @@ class IncidenteRede:
     equipamento: str
     severidade: str
     diagnostico: str
-    comando_remediacao: str
+    acao_id: Optional[str]
     s3_key: Optional[str] = None
     status: str = "PENDENTE"
+
